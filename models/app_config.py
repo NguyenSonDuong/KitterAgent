@@ -11,5 +11,7 @@ class AppConfig(BaseModel):
 
     active_provider: str = "local"
     max_agent_iterations: int = 8
+    prompts_dir: str = "prompts"
+    database_path: str = "data/kitter_agent.db"
     server: ServerConfig = Field(default_factory=ServerConfig)
     providers: Dict[str, ProviderConfig] = Field(default_factory=dict)

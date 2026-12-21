@@ -6,13 +6,16 @@ from interfaces.i_action_registry import IActionRegistry
 from interfaces.i_agent_runner import IAgentRunner
 from interfaces.i_ai_provider_factory import IAIProviderFactory
 from interfaces.i_config_service import IConfigService
+from interfaces.i_data_storage_service import IDataStorageService
+from interfaces.i_prompt_service import IPromptService
 from interfaces.i_socket_notifier import ISocketNotifier
+from models.agent_run_record import AgentRunRecord
 from models.agent_run_response import AgentRunResponse
 from models.chat_message import ChatMessage
 
 
 class AgentRunner(IAgentRunner):
-    """Bộ điều phối vòng lặp suy luận AI và thực thi action, đồng thời phát log tiến trình qua Socket."""
+    """Bộ điều phối vòng lặp suy luận AI và thực thi action, đồng thời phát log qua Socket và lưu lịch sử."""
 
     def __init__(
         self,
@@ -20,6 +23,8 @@ class AgentRunner(IAgentRunner):
         provider_factory: IAIProviderFactory,
         action_registry: IActionRegistry,
         socket_notifier: ISocketNotifier,
+        prompt_service: IPromptService,
+        storage_service: IDataStorageService,
     ) -> None:
         """
         Khởi tạo AgentRunner với các service phụ thuộc được inject qua DI.
@@ -29,6 +34,8 @@ class AgentRunner(IAgentRunner):
             provider_factory: Factory dùng để khởi tạo IAIProvider mục tiêu.
             action_registry: Kho lưu trữ các action mặc định khi không truyền danh sách riêng.
             socket_notifier: Service phát sự kiện tiến trình theo thời gian thực qua WebSocket.
+            prompt_service: Service đọc prompt hệ thống từ thư mục prompts.
+            storage_service: Service lưu trữ lịch sử các lượt chạy Agent vào SQLite.
 
         Returns:
             None.
@@ -37,6 +44,8 @@ class AgentRunner(IAgentRunner):
         self._provider_factory = provider_factory
         self._action_registry = action_registry
         self._socket_notifier = socket_notifier
+        self._prompt_service = prompt_service
+        self._storage_service = storage_service
 
     async def run(
         self,
@@ -44,6 +53,7 @@ class AgentRunner(IAgentRunner):
         actions: Optional[List[IAction]] = None,
         provider_name: Optional[str] = None,
         system_prompt: Optional[str] = None,
+        prompt_name: Optional[str] = None,
         task_id: Optional[str] = None,
     ) -> AgentRunResponse:
         """
@@ -54,6 +64,7 @@ class AgentRunner(IAgentRunner):
             actions: Danh sách IAction chỉ định riêng cho lượt chạy này (tùy chọn).
             provider_name: Tên profile AI provider muốn sử dụng (tùy chọn).
             system_prompt: Câu lệnh hệ thống tùy chỉnh thay cho mặc định (tùy chọn).
+            prompt_name: Tên file prompt trong thư mục prompts nếu không truyền system_prompt (tùy chọn).
             task_id: Mã định danh tác vụ để gom nhóm các sự kiện Socket (tùy chọn).
 
         Returns:
@@ -62,6 +73,7 @@ class AgentRunner(IAgentRunner):
         config = self._config_service.get_config()
         resolved_task_id = task_id or str(uuid.uuid4())
         resolved_provider = provider_name or config.active_provider
+        resolved_system_prompt = self._resolve_system_prompt(system_prompt, prompt_name)
         active_actions = actions if actions is not None else self._action_registry.list_actions()
         action_map: Dict[str, IAction] = {action.name: action for action in active_actions}
         tools = [
@@ -77,11 +89,7 @@ class AgentRunner(IAgentRunner):
         ]
 
         messages: List[ChatMessage] = [
-            ChatMessage(
-                role="system",
-                content=system_prompt
-                or "You are a helpful desktop AI agent. Use the provided tools when needed to answer accurately.",
-            ),
+            ChatMessage(role="system", content=resolved_system_prompt),
             ChatMessage(role="user", content=prompt),
         ]
 
@@ -121,7 +129,7 @@ class AgentRunner(IAgentRunner):
                         data={"output": final_output, "iterations": iteration},
                         task_id=resolved_task_id,
                     )
-                    return AgentRunResponse(
+                    run_response = AgentRunResponse(
                         task_id=resolved_task_id,
                         provider_name=resolved_provider,
                         success=True,
@@ -129,6 +137,8 @@ class AgentRunner(IAgentRunner):
                         iterations=iteration,
                         executed_actions=executed_actions,
                     )
+                    self._persist_run(prompt, run_response)
+                    return run_response
 
                 messages.append(
                     ChatMessage(
@@ -168,7 +178,7 @@ class AgentRunner(IAgentRunner):
                 source="agent_runner",
                 task_id=resolved_task_id,
             )
-            return AgentRunResponse(
+            limit_response = AgentRunResponse(
                 task_id=resolved_task_id,
                 provider_name=resolved_provider,
                 success=False,
@@ -177,6 +187,8 @@ class AgentRunner(IAgentRunner):
                 executed_actions=executed_actions,
                 error="Max iterations reached.",
             )
+            self._persist_run(prompt, limit_response)
+            return limit_response
         except Exception as exc:
             error_msg = str(exc)
             await self._socket_notifier.emit(
@@ -186,7 +198,7 @@ class AgentRunner(IAgentRunner):
                 data={"error": error_msg},
                 task_id=resolved_task_id,
             )
-            return AgentRunResponse(
+            error_response = AgentRunResponse(
                 task_id=resolved_task_id,
                 provider_name=resolved_provider,
                 success=False,
@@ -195,6 +207,56 @@ class AgentRunner(IAgentRunner):
                 executed_actions=executed_actions,
                 error=error_msg,
             )
+            self._persist_run(prompt, error_response)
+            return error_response
+
+    def _resolve_system_prompt(
+        self,
+        system_prompt: Optional[str],
+        prompt_name: Optional[str],
+    ) -> str:
+        """
+        Xác định nội dung prompt hệ thống theo thứ tự ưu tiên: truyền trực tiếp, tên file, hoặc mặc định.
+
+        Args:
+            system_prompt: Chuỗi system prompt truyền trực tiếp (tùy chọn).
+            prompt_name: Tên file prompt trong thư mục prompts (tùy chọn).
+
+        Returns:
+            Chuỗi nội dung system prompt hoàn chỉnh.
+        """
+        if system_prompt:
+            return system_prompt
+        if prompt_name:
+            return self._prompt_service.get_prompt(prompt_name)
+        try:
+            return self._prompt_service.get_prompt("default_system")
+        except FileNotFoundError:
+            return "You are a helpful desktop AI agent. Use the provided tools when needed to answer accurately."
+
+    def _persist_run(self, prompt: str, response: AgentRunResponse) -> None:
+        """
+        Lưu thông tin lượt chạy Agent vào cơ sở dữ liệu thông qua IDataStorageService.
+
+        Args:
+            prompt: Yêu cầu gốc từ người dùng.
+            response: Đối tượng kết quả AgentRunResponse cần lưu.
+
+        Returns:
+            None.
+        """
+        self._storage_service.save_agent_run(
+            AgentRunRecord(
+                task_id=response.task_id,
+                provider_name=response.provider_name,
+                prompt=prompt,
+                success=response.success,
+                output=response.output,
+                iterations=response.iterations,
+                executed_actions=response.executed_actions,
+                error=response.error,
+            )
+        )
 
     async def _execute_tool_call(
         self,
