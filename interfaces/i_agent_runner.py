@@ -15,6 +15,7 @@ class IAgentRunner(ABC):
         actions: Optional[List[IAction]] = None,
         provider_name: Optional[str] = None,
         system_prompt: Optional[str] = None,
+        prompt_name: Optional[str] = None,
         task_id: Optional[str] = None,
     ) -> AgentRunResponse:
         """
@@ -25,6 +26,7 @@ class IAgentRunner(ABC):
             actions: Danh sách action chỉ định riêng; dùng mặc định từ registry nếu bỏ trống.
             provider_name: Tên profile AI provider muốn sử dụng (tùy chọn).
             system_prompt: Chỉ dẫn hệ thống tùy chỉnh cho Agent (tùy chọn).
+            prompt_name: Tên file prompt trong thư mục prompts nếu không truyền system_prompt (tùy chọn).
             task_id: Mã định danh tác vụ để theo dõi sự kiện Socket theo thời gian thực (tùy chọn).
 
         Returns:

@@ -10,4 +10,5 @@ class AgentRunRequest(BaseModel):
     action_names: Optional[List[str]] = None
     provider_name: Optional[str] = None
     system_prompt: Optional[str] = None
+    prompt_name: Optional[str] = None
     task_id: Optional[str] = None
